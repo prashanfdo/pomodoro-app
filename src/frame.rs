@@ -18,12 +18,16 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, PtInRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, SHAppBarMessage, SetWindowSubclass, ABM_GETTASKBARPOS, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClientRect, GetCursorPos, WindowFromPoint, GA_ROOT, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWL_STYLE, HTBOTTOMRIGHT,
+    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetWindow, SetWindowPos, WindowFromPoint,
+    EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINEVENT_OUTOFCONTEXT, WM_NCACTIVATE,
+    WM_NCPAINT, WS_EX_TOPMOST, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWL_STYLE, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, MINMAXINFO, WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
     WS_MAXIMIZEBOX,
 };
@@ -49,6 +53,11 @@ pub fn install(hwnd: isize, mini: bool) {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZEBOX.0 as isize));
         let _ = SetWindowSubclass(hwnd, Some(subclass), 1, 0);
+        // Tells the slim bar at once when another window comes forward. The
+        // hooks last as long as the process.
+        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_REORDER] {
+            SetWinEventHook(event, event, None, Some(reordered), 0, 0, WINEVENT_OUTOFCONTEXT);
+        }
     }
 }
 
@@ -86,6 +95,49 @@ pub fn set_mini(on: bool) {
     set(DWMWA_BORDER_COLOR, border);
     set(DWMWA_WINDOW_CORNER_PREFERENCE, corners);
     set(DWMWA_NCRENDERING_POLICY, shadow);
+}
+
+/// Keeps the slim bar above other windows, the taskbar included. The taskbar is
+/// topmost too and comes to the front when it's used. Does nothing while the
+/// bar is already above it, and never takes focus.
+pub fn pin() {
+    if !MINI.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let topmost = GetWindowLongPtrW(window(), GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+        if !topmost || taskbar_above() {
+            place(HWND_TOPMOST);
+        }
+    }
+}
+
+pub fn unpin() {
+    place(HWND_NOTOPMOST);
+}
+
+fn place(after: HWND) {
+    unsafe {
+        let _ = SetWindowPos(window(), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+fn taskbar_above() -> bool {
+    let mut above = unsafe { GetWindow(window(), GW_HWNDPREV) };
+    while let Ok(hwnd) = above {
+        let mut name = [0u16; 32];
+        let len = unsafe { GetClassNameW(hwnd, &mut name) } as usize;
+        // One on the main monitor, "Secondary" ones on the others.
+        if matches!(String::from_utf16_lossy(&name[..len]).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return true;
+        }
+        above = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+    }
+    false
+}
+
+unsafe extern "system" fn reordered(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    pin();
 }
 
 /// Whether the mouse is over the window. Asked of Windows directly, because
@@ -154,6 +206,10 @@ unsafe extern "system" fn subclass(
                 }
                 hit
             }
+            // The slim bar has no frame, so keep Windows from painting its
+            // old-style one when focus changes (-1 means "don't repaint").
+            WM_NCACTIVATE if MINI.load(Ordering::Relaxed) => DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)),
+            WM_NCPAINT if MINI.load(Ordering::Relaxed) => LRESULT(0),
             WM_NCLBUTTONDBLCLK if wparam.0 == HTCAPTION as usize => LRESULT(0),
             WM_GETMINMAXINFO => {
                 let r = DefSubclassProc(hwnd, msg, wparam, lparam);

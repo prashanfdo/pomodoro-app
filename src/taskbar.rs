@@ -16,8 +16,7 @@ use windows::Win32::UI::Shell::{
     ITaskbarList3, TaskbarList, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, GetWindowRect, IsIconic, SendMessageW, SetWindowPos, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
-    ICONINFO, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    CreateIconIndirect, DestroyIcon, GetWindowRect, IsIconic, SendMessageW, SetWindowPos, HICON, ICONINFO, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     WM_SETICON,
 };
 
@@ -122,16 +121,6 @@ impl Taskbar {
                 return false;
             }
             SetWindowPos(self.hwnd, None, pos.0, pos.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok()
-        }
-    }
-
-    /// Pins the window above other windows, the taskbar included. The taskbar
-    /// is topmost too and comes back to the front when clicked, so the caller
-    /// repeats this on every tick to win the spot back. It never takes focus.
-    pub fn set_topmost(&self, on: bool) {
-        let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 

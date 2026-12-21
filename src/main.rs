@@ -51,6 +51,11 @@ const MINI_IDLE_BG: f32 = 0.75;
 /// Its label and icons then: lighter than MUTE, to stay readable when a white
 /// page shows through.
 const MINI_IDLE_INK: u32 = 0xc4c4cc;
+/// The fade between see-through and solid, its frames, and how often to look
+/// for the mouse in between.
+const FADE: Duration = Duration::from_millis(140);
+const FADE_STEP: Duration = Duration::from_millis(16);
+const IDLE_STEP: Duration = Duration::from_millis(60);
 
 struct Assets;
 
@@ -98,8 +103,8 @@ struct Pomodoro {
     music: Music,
     /// The stats reset waiting for its second, confirming click.
     confirm: Option<&'static str>,
-    /// Whether the mouse is over the slim bar.
-    hovered: bool,
+    /// How solid the slim bar is: 0 see-through, 1 with the mouse over it.
+    solid: f32,
 }
 
 impl Pomodoro {
@@ -121,24 +126,29 @@ impl Pomodoro {
             mini_h: MINI_H,
             music: Music::new(),
             confirm: None,
-            hovered: false,
+            solid: 0.,
         };
         set_see_through(window, this.timer.cfg.mini);
-        // The slim bar turns solid under the mouse. Checked more often than the
-        // clock ticks, so that it feels immediate.
+        // The slim bar fades to solid under the mouse and back again after.
         cx.spawn(async move |this, cx| {
+            let mut step = IDLE_STEP;
             loop {
-                cx.background_executor().timer(Duration::from_millis(60)).await;
-                let alive = this.update(cx, |this, cx| {
-                    let hovered = this.timer.cfg.mini && frame::hovered();
-                    if this.hovered != hovered {
-                        this.hovered = hovered;
+                cx.background_executor().timer(step).await;
+                let moving = this.update(cx, |this, cx| {
+                    let target = if this.timer.cfg.mini && frame::hovered() { 1. } else { 0. };
+                    let moving = this.solid != target;
+                    if moving {
+                        let by = FADE_STEP.as_secs_f32() / FADE.as_secs_f32();
+                        this.solid += (target - this.solid).clamp(-by, by);
                         cx.notify();
                     }
+                    moving
                 });
-                if alive.is_err() {
-                    break;
-                }
+                step = match moving {
+                    Ok(true) => FADE_STEP,
+                    Ok(false) => IDLE_STEP,
+                    Err(_) => break,
+                };
             }
         })
         .detach();
@@ -188,12 +198,11 @@ impl Pomodoro {
     /// Push the state out to the taskbar button and the window title.
     fn sync(&mut self, window: &mut Window) {
         let mini = self.timer.cfg.mini;
-        if let Some(tb) = &self.taskbar {
-            // Pinning again on every tick takes the spot back from the taskbar.
-            // Unpinning is done once; repeating it would keep raising the window.
-            if mini || self.pinned {
-                tb.set_topmost(mini);
-            }
+        // Unpinning is done once; repeating it would keep raising the window.
+        if mini {
+            frame::pin();
+        } else if self.pinned {
+            frame::unpin();
         }
         self.pinned = mini;
         if let Some(pos) = self.taskbar.as_ref().and_then(Taskbar::position) {
@@ -329,6 +338,14 @@ impl Drop for Pomodoro {
         }
         self.timer.on_quit();
     }
+}
+
+/// The color `t` (0 to 1) of the way from `a` to `b`.
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    [16, 8, 0].into_iter().fold(0, |out, shift| {
+        let (x, y) = ((a >> shift & 0xff) as f32, (b >> shift & 0xff) as f32);
+        out | ((x + (y - x) * t).round() as u32) << shift
+    })
 }
 
 /// Lets the desktop show through where the slim bar paints a translucent
@@ -470,8 +487,7 @@ impl Render for Pomodoro {
             // Sized to the taskbar's height: buttons and clock shrink on a slim taskbar.
             let b = (self.mini_h - 4.).min(36.);
             let font = (self.mini_h * 0.62).min(26.);
-            let idle = !self.hovered;
-            let ink = if idle { MINI_IDLE_INK } else { MUTE };
+            let ink = blend(MINI_IDLE_INK, MUTE, self.solid);
             let mini = div()
                 .flex_1()
                 .flex()
@@ -521,9 +537,8 @@ impl Render for Pomodoro {
                         )),
                 );
             let mut bg = rgb(WIN);
-            if idle {
-                bg.a = if frame::on_dark_taskbar() { MINI_TASKBAR_BG } else { MINI_IDLE_BG };
-            }
+            let clear = if frame::on_dark_taskbar() { MINI_TASKBAR_BG } else { MINI_IDLE_BG };
+            bg.a = clear + (1. - clear) * self.solid;
             return root.bg(bg).rounded(px(8.)).child(mini);
         }
 
