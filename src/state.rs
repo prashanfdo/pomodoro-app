@@ -37,6 +37,12 @@ pub struct Config {
     pub login: bool,
     /// Shrunk to the slim bar; kept across launches like the design.
     pub mini: bool,
+    /// Background rain switched on. The timer only plays it when this is set.
+    pub music: bool,
+    /// Set by the stats resets: the day (or the week's Monday) and the seconds
+    /// to leave out of that total. The log itself is never cut.
+    pub reset_day: Option<(String, f64)>,
+    pub reset_week: Option<(String, f64)>,
     /// Where each window state was last left: top-left corner in
     /// virtual-screen pixels, so it covers every monitor.
     pub pos_full: Option<(i32, i32)>,
@@ -47,7 +53,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { focus: 25, short: 5, long: 15, every: 4, auto: false, sound: true, login: true, mini: false, pos_full: None, pos_mini: None, size_full: None }
+        Self { focus: 25, short: 5, long: 15, every: 4, auto: false, sound: true, login: true, mini: false, music: false, reset_day: None, reset_week: None, pos_full: None, pos_mini: None, size_full: None }
     }
 }
 
@@ -389,18 +395,24 @@ impl Timer {
         self.save_cfg();
     }
 
+    pub fn toggle_music(&mut self) -> bool {
+        self.cfg.music = !self.cfg.music;
+        self.save_cfg();
+        self.cfg.music
+    }
+
     pub fn toggle_login(&mut self) {
         self.cfg.login = !self.cfg.login;
         self.save_cfg();
         crate::autostart::apply(self.cfg.login);
     }
 
-    pub fn today(&self) -> f64 {
+    fn logged_today(&self) -> f64 {
         self.log.get(&day_key(now_ms())).copied().unwrap_or(0.0)
     }
 
     /// Monday through today.
-    pub fn week(&self) -> f64 {
+    fn logged_week(&self) -> f64 {
         let today = Local::now().date_naive();
         let back = today.weekday().num_days_from_monday() as i64;
         (0..=back)
@@ -409,9 +421,56 @@ impl Timer {
             .sum()
     }
 
+    pub fn today(&self) -> f64 {
+        since_reset(self.logged_today(), &self.cfg.reset_day, &day_key(now_ms()))
+    }
+
+    pub fn week(&self) -> f64 {
+        since_reset(self.logged_week(), &self.cfg.reset_week, &week_key())
+    }
+
+    /// Starts today's total again from zero, and takes that time out of the
+    /// week's total too.
+    pub fn reset_today(&mut self) {
+        self.credit();
+        let week = week_without_today(self.week(), self.today());
+        self.cfg.reset_week = Some((week_key(), self.logged_week() - week));
+        self.cfg.reset_day = Some((day_key(now_ms()), self.logged_today()));
+        self.save_cfg();
+        self.save_log();
+    }
+
+    /// Starts this week's total again from zero. Today's total is untouched.
+    pub fn reset_week(&mut self) {
+        self.credit();
+        self.cfg.reset_week = Some((week_key(), self.logged_week()));
+        self.save_cfg();
+        self.save_log();
+    }
+
     pub fn on_quit(&mut self) {
         self.credit();
         self.save_log();
+    }
+}
+
+/// The Monday of the current week.
+fn week_key() -> String {
+    let today = Local::now().date_naive();
+    (today - Days::days(today.weekday().num_days_from_monday() as i64)).format("%Y-%m-%d").to_string()
+}
+
+/// The week's total once today's is taken out. After a week reset earlier today
+/// the week holds less than today does, so it stops at zero.
+fn week_without_today(week: f64, today: f64) -> f64 {
+    (week - today).max(0.0)
+}
+
+/// A total less what a reset in the same period left out.
+fn since_reset(logged: f64, reset: &Option<(String, f64)>, period: &str) -> f64 {
+    match reset {
+        Some((p, base)) if p == period => (logged - base).max(0.0),
+        _ => logged,
     }
 }
 
@@ -424,4 +483,32 @@ pub fn duration(secs: f64) -> String {
     let m = (secs / 60.0).floor() as u64;
     let h = m / 60;
     if h > 0 { format!("{h}h {:02}m", m % 60) } else { format!("{m}m") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_applies_only_to_its_own_period() {
+        let reset = Some(("2026-12-21".to_string(), 600.0));
+        assert_eq!(since_reset(600.0, &reset, "2026-12-21"), 0.0);
+        assert_eq!(since_reset(900.0, &reset, "2026-12-21"), 300.0);
+        assert_eq!(since_reset(900.0, &reset, "2026-12-22"), 900.0, "next period starts clean");
+        assert_eq!(since_reset(900.0, &None, "2026-12-21"), 900.0);
+    }
+
+    #[test]
+    fn resetting_today_takes_its_time_out_of_the_week() {
+        assert_eq!(week_without_today(5000.0, 3000.0), 2000.0);
+        assert_eq!(week_without_today(3000.0, 3000.0), 0.0);
+        assert_eq!(week_without_today(400.0, 3000.0), 0.0, "week was reset earlier today");
+    }
+
+    #[test]
+    fn settings_from_older_versions_still_load() {
+        let old: Config = serde_json::from_str(r#"{"focus":30,"mini":true,"size_full":[300.0,520.0]}"#).unwrap();
+        assert_eq!((old.focus, old.mini, old.music), (30, true, false));
+        assert!(old.reset_day.is_none());
+    }
 }

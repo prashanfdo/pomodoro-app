@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
+    SetCurrentProcessExplicitAppUserModelID,
     ITaskbarList3, TaskbarList, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -19,6 +20,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     WM_SETICON,
 };
+
+/// Gives the process its own taskbar identity. Without one, Windows matches the
+/// exe to its Start menu shortcut and draws the shortcut's icon on the taskbar
+/// button in place of the live one. Call before any window exists.
+pub fn use_own_identity() {
+    let id = if crate::state::is_dev() { w!("Pomodoro.Live.Dev") } else { w!("Pomodoro.Live") };
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(id);
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct Shown {

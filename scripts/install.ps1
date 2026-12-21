@@ -57,6 +57,17 @@ for ($i = 1; ; $i++) {
     catch { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
 }
 
+# The rain recording sits next to the exe, unmodified and with its notice.
+# It is not in git (personal use only), so fetch it when it's missing.
+$music = Join-Path $root 'assets\music\rainymood.mp3'
+if (-not (Test-Path $music)) {
+    try { Invoke-WebRequest https://media.rainymood.com/0.mp3 -OutFile "$music.part"; Move-Item "$music.part" $music }
+    catch { Write-Warning "Couldn't download the rain audio; the music button will be hidden. $_" }
+}
+if (Test-Path $music) {
+    Copy-Item $music, (Join-Path $root 'assets\music\NOTICE.txt') $dir -Force
+}
+
 $shell = New-Object -ComObject WScript.Shell
 $lnk = $shell.CreateShortcut($shortcut)
 $lnk.TargetPath = $exe

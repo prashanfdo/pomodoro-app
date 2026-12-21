@@ -1,0 +1,8 @@
+rainymood.mp3 is the rain recording from https://www.rainymood.com/,
+downloaded unmodified from https://media.rainymood.com/0.mp3.
+
+Copyright (c) 2026 Plain Theory, Inc. "Rainy Mood" is a trademark of
+Plain Theory, Inc. Terms: https://www.rainymood.com/terms.php
+
+The terms allow downloading it for personal, non-commercial use only. Don't
+modify it, and don't share or publish the file or a build that includes it.

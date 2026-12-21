@@ -13,6 +13,16 @@ This builds a release, copies it to `%LOCALAPPDATA%\Programs\Pomodoro`, adds a S
 - `-NoBuild` installs the exe already in `target\release`.
 - `-Uninstall` removes the app, the shortcut and the login item. Settings and stats are kept.
 
+## Music
+
+The note button plays the rain from [Rainy Mood](https://www.rainymood.com/) and mutes it. While it is on, the rain pauses and resumes with the timer. While it is off, the timer never starts it.
+
+The recording belongs to Plain Theory, Inc. and is licensed for personal, non-commercial use only. Git ignores `assets/music/rainymood.mp3`, and `install.ps1` downloads it if it is missing. Don't share it, or a build folder that includes it.
+
+## Reset stats
+
+In Settings, "Reset stats" starts the Today or Week total again from zero. Resetting Today also takes that time out of the week. Resetting Week leaves Today alone. The focus log in `log.json` is kept.
+
 ## Start at login
 
 The "Start at login" switch in Settings controls it, and it is on by default. The app adds itself to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with `--minimized`, so at sign-in it opens minimized to the taskbar.
@@ -41,4 +51,6 @@ The first build takes about 10 minutes because GPUI is large. Later builds take 
 - `src/taskbar.rs`: the live taskbar icon and progress bar
 - `src/autostart.rs`: the login item
 - `src/sound.rs`: the end-of-session chime
+- `src/music.rs`: the background rain
+- `src/frame.rs`: resize rules and the taskbar's height
 - `assets/`: fonts, SVG icons and `app.ico`. Regenerate the icon with `pwsh scripts/make-icon.ps1`.

@@ -7,15 +7,23 @@
 //!
 //! It also reads the taskbar's thickness, which sets the slim bar's height.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT,
+    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
+    DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE,
+};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, PtInRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, SHAppBarMessage, SetWindowSubclass, ABM_GETTASKBARPOS, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWL_STYLE, HTBOTTOMRIGHT,
+    GetAncestor, GetClientRect, GetCursorPos, WindowFromPoint, GA_ROOT, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWL_STYLE, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, MINMAXINFO, WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
     WS_MAXIMIZEBOX,
 };
@@ -25,10 +33,16 @@ pub const MIN_W: f32 = 300.;
 pub const MIN_H: f32 = 520.;
 
 static MINI: AtomicBool = AtomicBool::new(false);
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Size of the frame around the content, in physical pixels.
+static FRAME_W: AtomicI32 = AtomicI32::new(0);
+static FRAME_H: AtomicI32 = AtomicI32::new(0);
 
 pub fn install(hwnd: isize, mini: bool) {
-    MINI.store(mini, Ordering::Relaxed);
+    WINDOW.store(hwnd, Ordering::Relaxed);
+    set_mini(mini);
     let hwnd = HWND(hwnd as *mut _);
+    measure_frame(hwnd);
     unsafe {
         // No maximize: it would only stretch a layout made for a tall, narrow
         // window. Without the box, Windows also skips drag-to-top maximize.
@@ -38,8 +52,73 @@ pub fn install(hwnd: isize, mini: bool) {
     }
 }
 
+/// A minimized window reports a placeholder rect with no content area, and
+/// still does while Windows asks for the minimum size to restore it. The last
+/// real frame is kept through that.
+fn measure_frame(hwnd: HWND) {
+    unsafe {
+        let (mut w, mut c) = (RECT::default(), RECT::default());
+        let read = GetWindowRect(hwnd, &mut w).is_ok() && GetClientRect(hwnd, &mut c).is_ok();
+        if read && c.right > 0 && c.bottom > 0 {
+            FRAME_W.store(((w.right - w.left) - c.right).max(0), Ordering::Relaxed);
+            FRAME_H.store(((w.bottom - w.top) - c.bottom).max(0), Ordering::Relaxed);
+        }
+    }
+}
+
+fn window() -> HWND {
+    HWND(WINDOW.load(Ordering::Relaxed) as *mut _)
+}
+
+/// The slim bar drops the border, rounding and shadow Windows draws, so that
+/// it can sit in the taskbar like a part of it. The full window keeps them.
 pub fn set_mini(on: bool) {
     MINI.store(on, Ordering::Relaxed);
+    let (border, corners, shadow) = if on {
+        (DWMWA_COLOR_NONE, DWMWCP_DONOTROUND.0 as u32, DWMNCRP_DISABLED.0 as u32)
+    } else {
+        (DWMWA_COLOR_DEFAULT, DWMWCP_DEFAULT.0 as u32, DWMNCRP_USEWINDOWSTYLE.0 as u32)
+    };
+    let set = |what: DWMWINDOWATTRIBUTE, value: u32| unsafe {
+        // Windows 10 lacks the border and corner settings, and needs neither.
+        let _ = DwmSetWindowAttribute(window(), what, (&raw const value).cast(), 4);
+    };
+    set(DWMWA_BORDER_COLOR, border);
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, corners);
+    set(DWMWA_NCRENDERING_POLICY, shadow);
+}
+
+/// Whether the mouse is over the window. Asked of Windows directly, because
+/// the drag areas count as title bar and send no ordinary mouse events.
+pub fn hovered() -> bool {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p).is_ok() && GetAncestor(WindowFromPoint(p), GA_ROOT) == window() }
+}
+
+/// Whether the window sits on a dark taskbar: outside its monitor's work area,
+/// with Windows' own colors set to dark.
+pub fn on_dark_taskbar() -> bool {
+    let (mut r, mut m) = (RECT::default(), MONITORINFO::default());
+    m.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let mut light = 0u32;
+    let mut len = 4u32;
+    unsafe {
+        let monitor = MonitorFromWindow(window(), MONITOR_DEFAULTTONEAREST);
+        if GetWindowRect(window(), &mut r).is_err() || !GetMonitorInfoW(monitor, &mut m).as_bool() {
+            return false;
+        }
+        let read = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut light).cast()),
+            Some(&mut len),
+        );
+        let center = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        read.is_ok() && light == 0 && !PtInRect(&m.rcWork, center).as_bool()
+    }
 }
 
 /// Thickness of the primary taskbar in physical pixels (its height when at
@@ -83,13 +162,9 @@ unsafe extern "system" fn subclass(
                     let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
                     // The min track size counts the whole window, so add the
                     // frame GPUI leaves around the content.
-                    let (mut w, mut c) = (RECT::default(), RECT::default());
-                    let _ = GetWindowRect(hwnd, &mut w);
-                    let _ = GetClientRect(hwnd, &mut c);
-                    let fx = (w.right - w.left) - (c.right - c.left);
-                    let fy = (w.bottom - w.top) - (c.bottom - c.top);
-                    info.ptMinTrackSize.x = (MIN_W * scale).round() as i32 + fx.max(0);
-                    info.ptMinTrackSize.y = (MIN_H * scale).round() as i32 + fy.max(0);
+                    measure_frame(hwnd);
+                    info.ptMinTrackSize.x = (MIN_W * scale).round() as i32 + FRAME_W.load(Ordering::Relaxed);
+                    info.ptMinTrackSize.y = (MIN_H * scale).round() as i32 + FRAME_H.load(Ordering::Relaxed);
                 }
                 r
             }

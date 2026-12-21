@@ -2,6 +2,7 @@
 
 mod autostart;
 mod frame;
+mod music;
 mod sound;
 mod state;
 mod taskbar;
@@ -19,6 +20,7 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use music::Music;
 use state::{clock, duration, Field, Mode, Tick, Timer};
 use taskbar::Taskbar;
 
@@ -39,9 +41,16 @@ const MONO: &str = "JetBrains Mono";
 const W: f32 = 340.;
 const H: f32 = 640.;
 /// Slim bar height when the taskbar's can't be read.
-const MINI_H: f32 = 40.;
+const MINI_H: f32 = 36.;
 /// Gap kept above and below the slim bar inside the taskbar's height.
-const MINI_MARGIN: f32 = 4.;
+const MINI_MARGIN: f32 = 6.;
+/// Slim bar background opacity while the mouse is elsewhere: on a dark taskbar,
+/// and anywhere else, where a white page may show through.
+const MINI_TASKBAR_BG: f32 = 0.2;
+const MINI_IDLE_BG: f32 = 0.75;
+/// Its label and icons then: lighter than MUTE, to stay readable when a white
+/// page shows through.
+const MINI_IDLE_INK: u32 = 0xc4c4cc;
 
 struct Assets;
 
@@ -55,6 +64,8 @@ impl AssetSource for Assets {
             "icons/play.svg" => include_bytes!("../assets/icons/play.svg"),
             "icons/pause.svg" => include_bytes!("../assets/icons/pause.svg"),
             "icons/minimize.svg" => include_bytes!("../assets/icons/minimize.svg"),
+            "icons/music.svg" => include_bytes!("../assets/icons/music.svg"),
+            "icons/music-off.svg" => include_bytes!("../assets/icons/music-off.svg"),
             "icons/compact.svg" => include_bytes!("../assets/icons/compact.svg"),
             "icons/restore.svg" => include_bytes!("../assets/icons/restore.svg"),
             _ => return Ok(None),
@@ -84,6 +95,11 @@ struct Pomodoro {
     seen_size: Option<(f32, f32)>,
     /// Current slim bar height, from the taskbar.
     mini_h: f32,
+    music: Music,
+    /// The stats reset waiting for its second, confirming click.
+    confirm: Option<&'static str>,
+    /// Whether the mouse is over the slim bar.
+    hovered: bool,
 }
 
 impl Pomodoro {
@@ -103,7 +119,29 @@ impl Pomodoro {
             seen_pos: None,
             seen_size: None,
             mini_h: MINI_H,
+            music: Music::new(),
+            confirm: None,
+            hovered: false,
         };
+        set_see_through(window, this.timer.cfg.mini);
+        // The slim bar turns solid under the mouse. Checked more often than the
+        // clock ticks, so that it feels immediate.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                let alive = this.update(cx, |this, cx| {
+                    let hovered = this.timer.cfg.mini && frame::hovered();
+                    if this.hovered != hovered {
+                        this.hovered = hovered;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         if let Some(h) = hwnd {
             frame::install(h, this.timer.cfg.mini);
         }
@@ -179,6 +217,7 @@ impl Pomodoro {
                 self.seen_size = Some(now);
             }
         }
+        self.music.timer(self.timer.cfg.music, self.timer.running());
         let color = self.color();
         let t = &self.timer;
         let remaining = t.remaining();
@@ -225,6 +264,28 @@ impl Pomodoro {
         cx.stop_propagation();
     }
 
+    /// The music button: mutes, or unmutes and plays right away.
+    fn toggle_music(&mut self, cx: &mut Context<Self>) {
+        let on = self.timer.toggle_music();
+        self.music.button(on);
+        cx.notify();
+    }
+
+    /// The music button, in the mode's color while on and `off` while
+    /// muted. Left out when there is
+    /// no audio file to play.
+    fn music_button(&self, box_px: f32, off: u32, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let on = self.timer.cfg.music;
+        let button = if on {
+            ghost_in("music", "music", box_px, 18., 10., self.color())
+        } else {
+            ghost_in("music", "music-off", box_px, 18., 10., off)
+        };
+        self.music
+            .available()
+            .then(|| button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_music(cx))))
+    }
+
     /// Shrinks the window to the slim bar or back. The top-left corner stays put.
     fn set_mini(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         let was = self.timer.cfg.mini;
@@ -247,6 +308,7 @@ impl Pomodoro {
         self.seen_size = None;
         self.timer.set_mini(on);
         frame::set_mini(on);
+        set_see_through(window, on);
         if on {
             self.settings = false;
             self.mini_h = mini_height(window);
@@ -267,6 +329,16 @@ impl Drop for Pomodoro {
         }
         self.timer.on_quit();
     }
+}
+
+/// Lets the desktop show through where the slim bar paints a translucent
+/// background. The full window stays opaque.
+fn set_see_through(window: &Window, on: bool) {
+    window.set_background_appearance(if on {
+        WindowBackgroundAppearance::Transparent
+    } else {
+        WindowBackgroundAppearance::Opaque
+    });
 }
 
 /// The slim bar fills the taskbar's height, less a small margin above and below.
@@ -292,6 +364,18 @@ fn icon(name: &'static str, size_px: f32) -> gpui::Svg {
 
 /// A square ghost button that lights up on hover, like the design's `.ico`.
 fn ghost(id: &'static str, name: &'static str, box_px: f32, icon_px: f32, radius: f32) -> Stateful<Div> {
+    ghost_in(id, name, box_px, icon_px, radius, MUTE)
+}
+
+/// A ghost button with its icon in `color` at rest.
+fn ghost_in(
+    id: &'static str,
+    name: &'static str,
+    box_px: f32,
+    icon_px: f32,
+    radius: f32,
+    color: u32,
+) -> Stateful<Div> {
     div()
         .id(id)
         .group(id)
@@ -302,7 +386,7 @@ fn ghost(id: &'static str, name: &'static str, box_px: f32, icon_px: f32, radius
         .justify_center()
         .cursor_pointer()
         .hover(|s| s.bg(rgb(BTN)))
-        .child(icon(name, icon_px).text_color(rgb(MUTE)).group_hover(id, |s| s.text_color(rgb(INK))))
+        .child(icon(name, icon_px).text_color(rgb(color)).group_hover(id, |s| s.text_color(rgb(INK))))
 }
 
 /// The progress ring: a thin track plus an arc for the elapsed share,
@@ -386,6 +470,8 @@ impl Render for Pomodoro {
             // Sized to the taskbar's height: buttons and clock shrink on a slim taskbar.
             let b = (self.mini_h - 4.).min(36.);
             let font = (self.mini_h * 0.62).min(26.);
+            let idle = !self.hovered;
+            let ink = if idle { MINI_IDLE_INK } else { MUTE };
             let mini = div()
                 .flex_1()
                 .flex()
@@ -415,7 +501,7 @@ impl Render for Pomodoro {
                         .items_center()
                         .window_control_area(WindowControlArea::Drag)
                         .text_size(px(12.))
-                        .text_color(rgb(MUTE))
+                        .text_color(rgb(ink))
                         .child(t.mode.name()),
                 )
                 .child(
@@ -423,17 +509,22 @@ impl Render for Pomodoro {
                         .flex()
                         .items_center()
                         .gap(px(2.))
-                        .child(ghost("mini-go", if running { "pause" } else { "play" }, b, 18., 10.).on_click(
+                        .children(self.music_button(b, ink, cx))
+                        .child(ghost_in("mini-go", if running { "pause" } else { "play" }, b, 18., 10., ink).on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| this.act(window, cx, Timer::toggle)),
                         ))
-                        .child(ghost("restore", "restore", b, 18., 10.).on_click(cx.listener(
+                        .child(ghost_in("restore", "restore", b, 18., 10., ink).on_click(cx.listener(
                             |this, _: &ClickEvent, window, cx| this.set_mini(false, window, cx),
                         )))
-                        .child(ghost("mini-min", "minimize", b, 18., 10.).on_click(
+                        .child(ghost_in("mini-min", "minimize", b, 18., 10., ink).on_click(
                             |_: &ClickEvent, window, _| window.minimize_window(),
                         )),
                 );
-            return root.child(mini);
+            let mut bg = rgb(WIN);
+            if idle {
+                bg.a = if frame::on_dark_taskbar() { MINI_TASKBAR_BG } else { MINI_IDLE_BG };
+            }
+            return root.bg(bg).rounded(px(8.)).child(mini);
         }
 
         let bar = div()
@@ -443,11 +534,13 @@ impl Render for Pomodoro {
             .px(px(16.))
             .child(ghost("settings", "settings", 36., 18., 10.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.settings = true;
+                this.confirm = None;
                 this.opened += 1;
                 cx.notify();
             })))
             // The empty middle of the bar drags the window.
             .child(div().flex_1().h(px(36.)).window_control_area(WindowControlArea::Drag))
+            .children(self.music_button(36., MUTE, cx))
             .child(ghost("compact", "compact", 36., 18., 10.).on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| this.set_mini(true, window, cx),
             )))
@@ -536,7 +629,7 @@ impl Render for Pomodoro {
             .child(stats);
 
         if self.settings {
-            root = root.child(self.sheet(cx));
+            root = root.child(self.sheet(vh, cx));
         }
         root
     }
@@ -556,7 +649,8 @@ fn stat(value: String, label: &'static str, divider: bool) -> Div {
 }
 
 impl Pomodoro {
-    fn sheet(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `height` is the window's, for the slide-up from the bottom edge.
+    fn sheet(&self, height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = &self.timer.cfg;
         let header = div()
             .flex()
@@ -623,6 +717,39 @@ impl Pomodoro {
             )
         };
 
+        // Two clicks: the first turns the button into "Sure?".
+        let reset = |id: &'static str, label: &'static str, run: fn(&mut Timer)| {
+            let asking = self.confirm == Some(id);
+            div()
+                .id(id)
+                .h(px(32.))
+                .px(px(12.))
+                .rounded(px(8.))
+                .bg(rgb(BTN))
+                .flex()
+                .items_center()
+                .text_size(px(13.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(DIM)))
+                .when(asking, |d| d.text_color(rgb(ACC)))
+                .child(if asking { "Sure?" } else { label })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if this.confirm.take() == Some(id) {
+                        this.act(window, cx, run);
+                    } else {
+                        this.confirm = Some(id);
+                        cx.notify();
+                    }
+                }))
+        };
+        let resets = row("Reset stats").child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(reset("reset-today", "Today", Timer::reset_today))
+                .child(reset("reset-week", "Week", Timer::reset_week)),
+        );
+
         let kbd = |k: &'static str| {
             div()
                 .font_family(MONO)
@@ -634,30 +761,25 @@ impl Pomodoro {
                 .child(k)
         };
         let keys = div()
-            .mt_auto()
+            .flex_none()
+            .pt(px(12.))
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(5.))
+            .gap_x(px(12.))
+            .gap_y(px(5.))
             .text_size(px(12.))
             .text_color(rgb(0x55555c))
-            .child(kbd("Space"))
-            .child("start / pause")
-            .child(div().w(px(2.)))
-            .child(kbd("R"))
-            .child("reset")
-            .child(div().w(px(2.)))
-            .child(kbd("S"))
-            .child("skip")
-            .child(div().w(px(2.)))
-            .child(kbd("M"))
-            .child("slim bar");
+            .children(
+                [("Space", "start / pause"), ("R", "reset"), ("S", "skip"), ("M", "slim bar")]
+                    .map(|(k, does)| div().flex().items_center().gap(px(5.)).child(kbd(k)).child(does)),
+            );
 
         div()
             .id("sheet")
             .absolute()
             .left_0()
-            .w(px(W))
-            .h_full()
+            .size_full()
             .bg(rgb(WIN))
             .flex()
             .flex_col()
@@ -667,15 +789,24 @@ impl Pomodoro {
             // Swallow clicks so they don't reach the timer underneath.
             .occlude()
             .child(header)
-            .children(steppers)
-            .child(switch("auto", "Auto-start next", cfg.auto, Timer::toggle_auto))
-            .child(switch("sound", "Sound", cfg.sound, Timer::toggle_sound))
-            .child(switch("login", "Start at login", cfg.login, Timer::toggle_login))
+            // The rows scroll when the window is too short for all of them.
+            .child(
+                div()
+                    .id("rows")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(steppers)
+                    .child(switch("auto", "Auto-start next", cfg.auto, Timer::toggle_auto))
+                    .child(switch("sound", "Sound", cfg.sound, Timer::toggle_sound))
+                    .child(switch("login", "Start at login", cfg.login, Timer::toggle_login))
+                    .child(resets),
+            )
             .child(keys)
             .with_animation(
                 ("sheet-in", self.opened),
                 Animation::new(Duration::from_millis(300)).with_easing(gpui::ease_out_quint()),
-                |el, d| el.top(px(H * (1. - d))),
+                move |el, d| el.top(px(height * (1. - d))),
             )
     }
 }
@@ -692,6 +823,7 @@ fn row(label: &'static str) -> Div {
 }
 
 fn main() {
+    taskbar::use_own_identity();
     // The login item passes this, so sign-in doesn't throw a window in your face.
     let minimized = std::env::args().any(|a| a == autostart::MINIMIZED_FLAG);
     gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
