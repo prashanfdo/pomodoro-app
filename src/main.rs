@@ -1,0 +1,745 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod autostart;
+mod frame;
+mod sound;
+mod state;
+mod taskbar;
+
+use std::borrow::Cow;
+use std::f32::consts::PI;
+use std::time::Duration;
+
+use gpui::{
+    canvas, div, point, prelude::*, px, rgb, size, svg, Animation, AnimationExt, App, AssetSource,
+    Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent, LineCap,
+    LineJoin, PathBuilder, PathStyle, Pixels, Rgba, SharedString, Stateful, StrokeOptions,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowOptions,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use state::{clock, duration, Field, Mode, Tick, Timer};
+use taskbar::Taskbar;
+
+// Palette from the design's :root.
+const WIN: u32 = 0x141416;
+const LINE: u32 = 0x232327;
+const INK: u32 = 0xececef;
+const MUTE: u32 = 0x7d7d86;
+const ACC: u32 = 0xff5a4e;
+const BRK: u32 = 0x5ad1a3;
+const BTN: u32 = 0x1d1d21;
+const DIM: u32 = 0x2a2a2f;
+const DARK: u32 = 0x0b0b0c;
+
+const SANS: &str = "Inter";
+const MONO: &str = "JetBrains Mono";
+
+const W: f32 = 340.;
+const H: f32 = 640.;
+/// Slim bar height when the taskbar's can't be read.
+const MINI_H: f32 = 40.;
+/// Gap kept above and below the slim bar inside the taskbar's height.
+const MINI_MARGIN: f32 = 4.;
+
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        let bytes: &'static [u8] = match path {
+            "icons/settings.svg" => include_bytes!("../assets/icons/settings.svg"),
+            "icons/reset.svg" => include_bytes!("../assets/icons/reset.svg"),
+            "icons/skip.svg" => include_bytes!("../assets/icons/skip.svg"),
+            "icons/close.svg" => include_bytes!("../assets/icons/close.svg"),
+            "icons/play.svg" => include_bytes!("../assets/icons/play.svg"),
+            "icons/pause.svg" => include_bytes!("../assets/icons/pause.svg"),
+            "icons/minimize.svg" => include_bytes!("../assets/icons/minimize.svg"),
+            "icons/compact.svg" => include_bytes!("../assets/icons/compact.svg"),
+            "icons/restore.svg" => include_bytes!("../assets/icons/restore.svg"),
+            _ => return Ok(None),
+        };
+        Ok(Some(Cow::Borrowed(bytes)))
+    }
+
+    fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
+struct Pomodoro {
+    timer: Timer,
+    focus: FocusHandle,
+    taskbar: Option<Taskbar>,
+    settings: bool,
+    /// Bumped on each open so the slide-up animation restarts.
+    opened: usize,
+    title: String,
+    /// Whether the window is currently pinned on top (slim bar only).
+    pinned: bool,
+    /// Position seen on the previous tick. A position is saved once it holds
+    /// still for a tick, so a drag writes the file once, not on every step.
+    seen_pos: Option<(i32, i32)>,
+    /// Full window size seen on the previous tick, saved the same way.
+    seen_size: Option<(f32, f32)>,
+    /// Current slim bar height, from the taskbar.
+    mini_h: f32,
+}
+
+impl Pomodoro {
+    fn new(timer: Timer, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let hwnd = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+            _ => None,
+        };
+        let mut this = Self {
+            timer,
+            focus: cx.focus_handle(),
+            taskbar: hwnd.map(Taskbar::new),
+            settings: false,
+            opened: 0,
+            title: String::new(),
+            pinned: false,
+            seen_pos: None,
+            seen_size: None,
+            mini_h: MINI_H,
+        };
+        if let Some(h) = hwnd {
+            frame::install(h, this.timer.cfg.mini);
+        }
+        this.mini_h = mini_height(window);
+        if this.timer.cfg.mini {
+            window.resize(size(px(W), px(this.mini_h)));
+        }
+        // Put the window back where this state was last left.
+        if let (Some(tb), Some(pos)) = (&this.taskbar, this.timer.saved_pos(this.timer.cfg.mini)) {
+            tb.move_to(pos);
+        }
+        this.sync(window);
+        // Keep the login item in step with the setting (and with where the exe is now).
+        autostart::apply(this.timer.cfg.login);
+
+        // Tick four times a second, like the design. The clock itself is a
+        // deadline, so a late tick never drifts the time.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let alive = this.update_in(cx, |this, window, cx| {
+                    if let Tick::Finished { chime } = this.timer.tick() {
+                        if chime {
+                            sound::chime();
+                        }
+                    }
+                    this.sync(window);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        this
+    }
+
+    fn color(&self) -> u32 {
+        if self.timer.mode == Mode::Focus { ACC } else { BRK }
+    }
+
+    /// Push the state out to the taskbar button and the window title.
+    fn sync(&mut self, window: &mut Window) {
+        let mini = self.timer.cfg.mini;
+        if let Some(tb) = &self.taskbar {
+            // Pinning again on every tick takes the spot back from the taskbar.
+            // Unpinning is done once; repeating it would keep raising the window.
+            if mini || self.pinned {
+                tb.set_topmost(mini);
+            }
+        }
+        self.pinned = mini;
+        if let Some(pos) = self.taskbar.as_ref().and_then(Taskbar::position) {
+            if self.seen_pos == Some(pos) {
+                self.timer.remember_pos(mini, pos);
+            }
+            self.seen_pos = Some(pos);
+            let vp = window.viewport_size();
+            let now = (f32::from(vp.width).round(), f32::from(vp.height).round());
+            if mini {
+                // Snap back if Windows resized the bar (e.g. Win+arrow snapping).
+                if (now.0 - W).abs() > 1. || (now.1 - self.mini_h).abs() > 1. {
+                    window.resize(size(px(W), px(self.mini_h)));
+                }
+            } else {
+                // The height check skips a tick where the switch out of the slim
+                // bar hasn't resized the window yet.
+                if self.seen_size == Some(now) && now.1 >= frame::MIN_H - 1. {
+                    self.timer.remember_size(now);
+                }
+                self.seen_size = Some(now);
+            }
+        }
+        let color = self.color();
+        let t = &self.timer;
+        let remaining = t.remaining();
+        if let Some(tb) = &mut self.taskbar {
+            tb.update(remaining, color, t.fraction(), t.running());
+        }
+        let mut title = if t.running() {
+            format!("{} · {}", clock(remaining), t.mode.name())
+        } else {
+            "Pomodoro".to_string()
+        };
+        if state::is_dev() {
+            title.push_str(" (dev)");
+        }
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+    }
+
+    fn act(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Timer)) {
+        f(&mut self.timer);
+        self.sync(window);
+        cx.notify();
+    }
+
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+            return;
+        }
+        match k.key.as_str() {
+            // Holding space would otherwise flip start/pause on every repeat.
+            "space" if !e.is_held => self.act(window, cx, Timer::toggle),
+            "r" if !e.is_held => self.act(window, cx, Timer::reset),
+            "s" if !e.is_held => self.act(window, cx, Timer::skip),
+            "m" if !e.is_held => self.set_mini(!self.timer.cfg.mini, window, cx),
+            "escape" if self.settings => {
+                self.settings = false;
+                cx.notify();
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Shrinks the window to the slim bar or back. The top-left corner stays put.
+    fn set_mini(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let was = self.timer.cfg.mini;
+        if was == on {
+            return;
+        }
+        // Each state keeps its own spot: save where this one is, then jump
+        // to where the other was last left (if that monitor is still there).
+        if let Some(tb) = &self.taskbar {
+            if let Some(pos) = tb.position() {
+                self.timer.remember_pos(was, pos);
+            }
+            if let Some(pos) = self.timer.saved_pos(on) {
+                // Move before resizing: crossing to a monitor with another DPI
+                // rescales the window, and the resize must use the new scale.
+                tb.move_to(pos);
+            }
+        }
+        self.seen_pos = None;
+        self.seen_size = None;
+        self.timer.set_mini(on);
+        frame::set_mini(on);
+        if on {
+            self.settings = false;
+            self.mini_h = mini_height(window);
+            window.resize(size(px(W), px(self.mini_h)));
+        } else {
+            let (w, h) = full_size(&self.timer);
+            window.resize(size(px(w), px(h)));
+        }
+        self.sync(window);
+        cx.notify();
+    }
+}
+
+impl Drop for Pomodoro {
+    fn drop(&mut self) {
+        if let Some(pos) = self.taskbar.as_ref().and_then(Taskbar::position) {
+            self.timer.remember_pos(self.timer.cfg.mini, pos);
+        }
+        self.timer.on_quit();
+    }
+}
+
+/// The slim bar fills the taskbar's height, less a small margin above and below.
+fn mini_height(window: &Window) -> f32 {
+    frame::taskbar_thickness()
+        .map(|t| t as f32 / window.scale_factor() - 2. * MINI_MARGIN)
+        .unwrap_or(MINI_H)
+        .clamp(28., 72.)
+}
+
+/// The full window's saved size, or the design's 340 x 640.
+fn full_size(timer: &Timer) -> (f32, f32) {
+    timer
+        .cfg
+        .size_full
+        .map(|(w, h)| (w.max(frame::MIN_W), h.max(frame::MIN_H)))
+        .unwrap_or((W, H))
+}
+
+fn icon(name: &'static str, size_px: f32) -> gpui::Svg {
+    svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size_px)).flex_none()
+}
+
+/// A square ghost button that lights up on hover, like the design's `.ico`.
+fn ghost(id: &'static str, name: &'static str, box_px: f32, icon_px: f32, radius: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .group(id)
+        .size(px(box_px))
+        .rounded(px(radius))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(BTN)))
+        .child(icon(name, icon_px).text_color(rgb(MUTE)).group_hover(id, |s| s.text_color(rgb(INK))))
+}
+
+/// The progress ring: a thin track plus an arc for the elapsed share,
+/// starting at 12 o'clock and growing clockwise.
+fn ring(fraction: f32, color: Rgba, diameter: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b: Bounds<Pixels>, _, window, _| {
+            let stroke = 3.0;
+            let c = b.center();
+            // 116 of 244 in the design: the stroke sits 6px inside the box.
+            let r = px(diameter / 2. - 6.);
+            let at = |a: f32| point(c.x + r * a.cos(), c.y + r * a.sin());
+            let pen = || {
+                PathBuilder::stroke(px(stroke)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: stroke,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                }))
+            };
+            // A full circle is two half arcs: one SVG arc can't start and end
+            // at the same point.
+            let mut track = pen();
+            track.move_to(at(-PI / 2.));
+            track.arc_to(point(r, r), px(0.), false, true, at(PI / 2.));
+            track.arc_to(point(r, r), px(0.), false, true, at(-PI / 2.));
+            if let Ok(p) = track.build() {
+                window.paint_path(p, rgb(LINE));
+            }
+            if fraction <= 0.0005 {
+                return;
+            }
+            let start = -PI / 2.;
+            let mut arc = pen();
+            arc.move_to(at(start));
+            if fraction >= 0.9995 {
+                arc.arc_to(point(r, r), px(0.), false, true, at(start + PI));
+                arc.arc_to(point(r, r), px(0.), false, true, at(start));
+            } else {
+                let end = start + 2. * PI * fraction;
+                arc.arc_to(point(r, r), px(0.), fraction > 0.5, true, at(end));
+            }
+            if let Ok(p) = arc.build() {
+                window.paint_path(p, color);
+            }
+        },
+    )
+    .size(px(diameter))
+}
+
+impl Render for Pomodoro {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.timer;
+        let c = rgb(self.color());
+        let running = t.running();
+
+        // The dial grows with the window. At the design's 340 x 640 it is 244px:
+        // 48px of side margin, and 234px of height for the bar, the controls
+        // and the stats. Height only needs to leave the ring room to breathe.
+        let vp = window.viewport_size();
+        let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
+        let diameter = (vw - 96.).min(vh - 234. - 24.).max(150.);
+        let k = diameter / 244.;
+
+        let root = div()
+            .id("root")
+            .key_context("Pomodoro")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(WIN))
+            .text_color(rgb(INK))
+            .font_family(SANS)
+            .text_size(px(15.))
+            .flex();
+
+        if t.cfg.mini {
+            // Sized to the taskbar's height: buttons and clock shrink on a slim taskbar.
+            let b = (self.mini_h - 4.).min(36.);
+            let font = (self.mini_h * 0.62).min(26.);
+            let mini = div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .pl(px(18.))
+                .pr(px(10.))
+                // Time and label drag the window; the buttons stay clickable.
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .window_control_area(WindowControlArea::Drag)
+                        .font_family(MONO)
+                        .font_weight(FontWeight::LIGHT)
+                        .text_size(px(font))
+                        .text_color(c)
+                        .child(clock(t.remaining())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .window_control_area(WindowControlArea::Drag)
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTE))
+                        .child(t.mode.name()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(ghost("mini-go", if running { "pause" } else { "play" }, b, 18., 10.).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.act(window, cx, Timer::toggle)),
+                        ))
+                        .child(ghost("restore", "restore", b, 18., 10.).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.set_mini(false, window, cx),
+                        )))
+                        .child(ghost("mini-min", "minimize", b, 18., 10.).on_click(
+                            |_: &ClickEvent, window, _| window.minimize_window(),
+                        )),
+                );
+            return root.child(mini);
+        }
+
+        let bar = div()
+            .flex()
+            .items_center()
+            .pt(px(14.))
+            .px(px(16.))
+            .child(ghost("settings", "settings", 36., 18., 10.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.settings = true;
+                this.opened += 1;
+                cx.notify();
+            })))
+            // The empty middle of the bar drags the window.
+            .child(div().flex_1().h(px(36.)).window_control_area(WindowControlArea::Drag))
+            .child(ghost("compact", "compact", 36., 18., 10.).on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| this.set_mini(true, window, cx),
+            )))
+            .child(ghost("minimize", "minimize", 36., 18., 10.).on_click(|_: &ClickEvent, window, _| {
+                window.minimize_window()
+            }));
+
+        let every = t.cfg.every;
+        let on = t.dots_on();
+        let dots = div().flex().gap(px(8.)).justify_center().mt(px(14.)).children(
+            (0..every).map(|i| div().size(px(6.)).rounded_full().bg(if i < on { c } else { rgb(LINE) })),
+        );
+
+        let readout = div()
+            .absolute()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .font_family(MONO)
+                    .font_weight(FontWeight::LIGHT)
+                    .text_size(px(58. * k))
+                    .line_height(px(58. * k))
+                    .flex()
+                    // GPUI has no letter-spacing, so each glyph gets the
+                    // design's -2px as a margin instead.
+                    .children(clock(t.remaining()).chars().enumerate().map(|(i, ch)| {
+                        div().when(i > 0, |d| d.ml(px(-2. * k))).child(ch.to_string())
+                    })),
+            )
+            .child(div().text_color(rgb(MUTE)).text_size(px(13.)).mt(px(10.)).child(t.mode.name()))
+            .child(dots);
+
+        let dial = div()
+            .flex_1()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(ring(t.fraction() as f32, c, diameter))
+            .child(readout);
+
+        let go = div()
+            .id("go")
+            .size(px(68.))
+            .rounded_full()
+            .bg(c)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .active(|s| s.opacity(0.85))
+            .child(icon(if running { "pause" } else { "play" }, 24.).text_color(rgb(DARK)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.act(window, cx, Timer::toggle)));
+
+        let controls = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(22.))
+            .pt(px(26.))
+            .pb(px(30.))
+            .child(ghost("reset", "reset", 44., 20., 22.).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.act(window, cx, Timer::reset)
+            })))
+            .child(go)
+            .child(ghost("skip", "skip", 44., 20., 22.).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.act(window, cx, Timer::skip)
+            })));
+
+        let stats = div()
+            .flex()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(stat(duration(t.today()), "Today", false))
+            .child(stat(duration(t.week()), "This week", true));
+
+        let mut root = root
+            .flex_col()
+            .child(bar)
+            .child(dial)
+            .child(controls)
+            .child(stats);
+
+        if self.settings {
+            root = root.child(self.sheet(cx));
+        }
+        root
+    }
+}
+
+fn stat(value: String, label: &'static str, divider: bool) -> Div {
+    let d = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(14.))
+        .pb(px(18.))
+        .child(div().font_family(MONO).text_size(px(18.)).line_height(px(27.)).child(value))
+        .child(div().text_color(rgb(MUTE)).text_size(px(12.)).line_height(px(18.)).child(label));
+    if divider { d.border_l_1().border_color(rgb(LINE)) } else { d }
+}
+
+impl Pomodoro {
+    fn sheet(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cfg = &self.timer.cfg;
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .mt(px(-2.))
+            .ml(px(-4.))
+            .mb(px(12.))
+            .child(ghost("close-settings", "close", 36., 18., 10.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.settings = false;
+                cx.notify();
+            })))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Settings"));
+
+        let steppers = Field::ALL.into_iter().map(|f| {
+            let value = format!("{}{}", cfg.get(f), f.unit());
+            let step = |sign: i32, glyph: &'static str| {
+                div()
+                    .id(SharedString::from(format!("{}-{sign}", f.label())))
+                    .size(px(32.))
+                    .rounded(px(8.))
+                    .bg(rgb(BTN))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(DIM)))
+                    .child(glyph)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.act(window, cx, |t| t.step(f, sign))
+                    }))
+            };
+            row(f.label()).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(step(-1, "−"))
+                    .child(div().w(px(44.)).flex().justify_center().font_family(MONO).child(value))
+                    .child(step(1, "+")),
+            )
+        });
+
+        let switch = |id: &'static str, label: &'static str, on: bool, flip: fn(&mut Timer)| {
+            row(label).child(
+                div()
+                    .id(id)
+                    .w(px(44.))
+                    .h(px(26.))
+                    .rounded(px(13.))
+                    .relative()
+                    .cursor_pointer()
+                    .bg(rgb(if on { ACC } else { DIM }))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.))
+                            .left(px(if on { 21. } else { 3. }))
+                            .size(px(20.))
+                            .rounded_full()
+                            .bg(rgb(if on { 0xffffff } else { 0x8b8b94 })),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.act(window, cx, flip))),
+            )
+        };
+
+        let kbd = |k: &'static str| {
+            div()
+                .font_family(MONO)
+                .text_size(px(11.))
+                .text_color(rgb(MUTE))
+                .bg(rgb(BTN))
+                .rounded(px(4.))
+                .px(px(5.))
+                .child(k)
+        };
+        let keys = div()
+            .mt_auto()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .text_size(px(12.))
+            .text_color(rgb(0x55555c))
+            .child(kbd("Space"))
+            .child("start / pause")
+            .child(div().w(px(2.)))
+            .child(kbd("R"))
+            .child("reset")
+            .child(div().w(px(2.)))
+            .child(kbd("S"))
+            .child("skip")
+            .child(div().w(px(2.)))
+            .child(kbd("M"))
+            .child("slim bar");
+
+        div()
+            .id("sheet")
+            .absolute()
+            .left_0()
+            .w(px(W))
+            .h_full()
+            .bg(rgb(WIN))
+            .flex()
+            .flex_col()
+            .pt(px(16.))
+            .px(px(20.))
+            .pb(px(20.))
+            // Swallow clicks so they don't reach the timer underneath.
+            .occlude()
+            .child(header)
+            .children(steppers)
+            .child(switch("auto", "Auto-start next", cfg.auto, Timer::toggle_auto))
+            .child(switch("sound", "Sound", cfg.sound, Timer::toggle_sound))
+            .child(switch("login", "Start at login", cfg.login, Timer::toggle_login))
+            .child(keys)
+            .with_animation(
+                ("sheet-in", self.opened),
+                Animation::new(Duration::from_millis(300)).with_easing(gpui::ease_out_quint()),
+                |el, d| el.top(px(H * (1. - d))),
+            )
+    }
+}
+
+fn row(label: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .py(px(14.))
+        .border_b_1()
+        .border_color(rgb(LINE))
+        .child(div().text_color(rgb(MUTE)).text_size(px(14.)).child(label))
+}
+
+fn main() {
+    // The login item passes this, so sign-in doesn't throw a window in your face.
+    let minimized = std::env::args().any(|a| a == autostart::MINIMIZED_FLAG);
+    gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
+        let fonts: Vec<Cow<'static, [u8]>> = vec![
+            Cow::Borrowed(include_bytes!("../assets/fonts/inter-latin-400-normal.ttf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/inter-latin-500-normal.ttf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/inter-latin-600-normal.ttf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/jetbrains-mono-latin-300-normal.ttf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/jetbrains-mono-latin-400-normal.ttf")),
+        ];
+        if let Err(e) = cx.text_system().add_fonts(fonts) {
+            eprintln!("fonts: {e}");
+        }
+
+        let timer = Timer::load();
+        // The slim bar gets its exact height from the taskbar once the window exists.
+        let (w, h) = if timer.cfg.mini { (W, MINI_H) } else { full_size(&timer) };
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Pomodoro".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                is_resizable: true,
+                is_minimizable: true,
+                focus: !minimized,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| Pomodoro::new(timer, window, cx));
+                let focus = view.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                if minimized {
+                    window.minimize_window();
+                }
+                view
+            },
+        );
+        if let Err(e) = opened {
+            eprintln!("could not open the window: {e}");
+            cx.quit();
+        }
+        if !minimized {
+            cx.activate(true);
+        }
+    });
+}
