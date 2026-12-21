@@ -3,13 +3,14 @@
 mod autostart;
 mod frame;
 mod music;
+mod nudge;
 mod sound;
 mod state;
 mod taskbar;
 
 use std::borrow::Cow;
 use std::f32::consts::PI;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, size, svg, Animation, AnimationExt, App, AssetSource,
@@ -21,6 +22,7 @@ use gpui::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use music::Music;
+use nudge::Nudge;
 use state::{clock, duration, Field, Mode, Tick, Timer};
 use taskbar::Taskbar;
 
@@ -56,6 +58,9 @@ const MINI_IDLE_INK: u32 = 0xc4c4cc;
 const FADE: Duration = Duration::from_millis(140);
 const FADE_STEP: Duration = Duration::from_millis(16);
 const IDLE_STEP: Duration = Duration::from_millis(60);
+/// The nudge's flash and how many times it pulses.
+const FLASH: Duration = Duration::from_millis(4000);
+const PULSES: f32 = 5.;
 
 struct Assets;
 
@@ -105,6 +110,9 @@ struct Pomodoro {
     confirm: Option<&'static str>,
     /// How solid the slim bar is: 0 see-through, 1 with the mouse over it.
     solid: f32,
+    nudge: Nudge,
+    /// When the last nudge began to flash.
+    flash: Option<Instant>,
 }
 
 impl Pomodoro {
@@ -127,6 +135,8 @@ impl Pomodoro {
             music: Music::new(),
             confirm: None,
             solid: 0.,
+            nudge: Nudge::new(),
+            flash: None,
         };
         set_see_through(window, this.timer.cfg.mini);
         // The slim bar fades to solid under the mouse and back again after.
@@ -140,6 +150,13 @@ impl Pomodoro {
                     if moving {
                         let by = FADE_STEP.as_secs_f32() / FADE.as_secs_f32();
                         this.solid += (target - this.solid).clamp(-by, by);
+                    }
+                    if this.flash.is_some_and(|t| t.elapsed() > FLASH || this.timer.running()) {
+                        this.flash = None;
+                        cx.notify();
+                    }
+                    let moving = moving || this.flash.is_some();
+                    if moving {
                         cx.notify();
                     }
                     moving
@@ -176,6 +193,12 @@ impl Pomodoro {
                     if let Tick::Finished { chime } = this.timer.tick() {
                         if chime {
                             sound::chime();
+                        }
+                    }
+                    if this.nudge.due(this.timer.cfg.nudge && this.timer.waiting()) {
+                        this.flash = Some(Instant::now());
+                        if this.timer.cfg.sound {
+                            sound::ding();
                         }
                     }
                     this.sync(window);
@@ -271,6 +294,12 @@ impl Pomodoro {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// How brightly the nudge glows right now, 0 to 1, over a few soft pulses.
+    fn glow(&self) -> f32 {
+        let Some(t) = self.flash.map(|f| f.elapsed().as_secs_f32() / FLASH.as_secs_f32()) else { return 0. };
+        if t < 1. { (t * PULSES * PI).sin().powi(2) } else { 0. }
     }
 
     /// The music button: mutes, or unmutes and plays right away.
@@ -460,6 +489,7 @@ impl Render for Pomodoro {
         let t = &self.timer;
         let c = rgb(self.color());
         let running = t.running();
+        let glow = self.glow();
 
         // The dial grows with the window. At the design's 340 x 640 it is 244px:
         // 48px of side margin, and 234px of height for the bar, the controls
@@ -487,7 +517,7 @@ impl Render for Pomodoro {
             // Sized to the taskbar's height: buttons and clock shrink on a slim taskbar.
             let b = (self.mini_h - 4.).min(36.);
             let font = (self.mini_h * 0.62).min(26.);
-            let ink = blend(MINI_IDLE_INK, MUTE, self.solid);
+            let ink = blend(blend(MINI_IDLE_INK, MUTE, self.solid), INK, glow);
             let mini = div()
                 .flex_1()
                 .flex()
@@ -506,7 +536,7 @@ impl Render for Pomodoro {
                         .font_family(MONO)
                         .font_weight(FontWeight::LIGHT)
                         .text_size(px(font))
-                        .text_color(c)
+                        .text_color(rgb(blend(self.color(), INK, glow)))
                         .child(clock(t.remaining())),
                 )
                 .child(
@@ -536,9 +566,9 @@ impl Render for Pomodoro {
                             |_: &ClickEvent, window, _| window.minimize_window(),
                         )),
                 );
-            let mut bg = rgb(WIN);
+            let mut bg = rgb(blend(WIN, ACC, glow));
             let clear = if frame::on_dark_taskbar() { MINI_TASKBAR_BG } else { MINI_IDLE_BG };
-            bg.a = clear + (1. - clear) * self.solid;
+            bg.a = clear + (1. - clear) * self.solid.max(glow);
             return root.bg(bg).rounded(px(8.)).child(mini);
         }
 
@@ -637,6 +667,7 @@ impl Render for Pomodoro {
             .child(stat(duration(t.week()), "This week", true));
 
         let mut root = root
+            .bg(rgb(blend(WIN, ACC, glow * 0.5)))
             .flex_col()
             .child(bar)
             .child(dial)
@@ -814,6 +845,7 @@ impl Pomodoro {
                     .children(steppers)
                     .child(switch("auto", "Auto-start next", cfg.auto, Timer::toggle_auto))
                     .child(switch("sound", "Sound", cfg.sound, Timer::toggle_sound))
+                    .child(switch("nudge", "Nudge me back", cfg.nudge, Timer::toggle_nudge))
                     .child(switch("login", "Start at login", cfg.login, Timer::toggle_login))
                     .child(resets),
             )

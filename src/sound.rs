@@ -7,12 +7,11 @@ use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFA
 
 const RATE: u32 = 44_100;
 
-fn wav() -> &'static [u8] {
-    static WAV: OnceLock<Vec<u8>> = OnceLock::new();
-    WAV.get_or_init(|| {
+/// Soft sine notes, each a start time (s) and a pitch (Hz), as a WAV.
+fn wav(notes: &[(f32, f32)]) -> Vec<u8> {
         let len = (RATE as f32 * 1.0) as usize;
         let mut samples = vec![0f32; len];
-        for (delay, freq) in [(0.0, 880.0), (0.22, 660.0), (0.44, 880.0)] {
+        for &(delay, freq) in notes {
             let start = (delay * RATE as f32) as usize;
             for n in 0..(0.55 * RATE as f32) as usize {
                 let t = n as f32 / RATE as f32;
@@ -42,13 +41,24 @@ fn wav() -> &'static [u8] {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&data);
         out
-    })
 }
 
+/// The end of a session.
 pub fn chime() {
+    static WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    play(WAV.get_or_init(|| wav(&[(0.0, 880.0), (0.22, 660.0), (0.44, 880.0)])));
+}
+
+/// The nudge: one bell-like ding, an octave and a twelfth over its base.
+pub fn ding() {
+    static WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    play(WAV.get_or_init(|| wav(&[(0.0, 587.0), (0.0, 1174.0), (0.0, 1761.0)])));
+}
+
+fn play(wav: &'static [u8]) {
     // SND_MEMORY treats the "name" pointer as the WAV bytes; the buffer is
     // static, so it outlives the async playback.
     unsafe {
-        let _ = PlaySoundW(PCWSTR(wav().as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        let _ = PlaySoundW(PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     }
 }

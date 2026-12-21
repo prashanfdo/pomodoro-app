@@ -39,6 +39,8 @@ pub struct Config {
     pub mini: bool,
     /// Background rain switched on. The timer only plays it when this is set.
     pub music: bool,
+    /// Nudge when media plays while a session waits.
+    pub nudge: bool,
     /// Set by the stats resets: the day (or the week's Monday) and the seconds
     /// to leave out of that total. The log itself is never cut.
     pub reset_day: Option<(String, f64)>,
@@ -53,7 +55,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { focus: 25, short: 5, long: 15, every: 4, auto: false, sound: true, login: true, mini: false, music: false, reset_day: None, reset_week: None, pos_full: None, pos_mini: None, size_full: None }
+        Self { focus: 25, short: 5, long: 15, every: 4, auto: false, sound: true, login: true, mini: false, music: false, nudge: true, reset_day: None, reset_week: None, pos_full: None, pos_mini: None, size_full: None }
     }
 }
 
@@ -187,6 +189,8 @@ pub struct Timer {
     left: f64,
     /// When the session ends, while running.
     end: Option<Instant>,
+    /// The next session follows one that was begun, and waits to be started.
+    follows: bool,
     /// Focus sessions completed since launch.
     pub done: u32,
     /// Seconds of focus per local day, "YYYY-MM-DD".
@@ -211,6 +215,7 @@ impl Timer {
             mode: Mode::Focus,
             left,
             end: None,
+            follows: false,
             done: 0,
             log: load("log.json"),
             last_credit: 0.0,
@@ -311,10 +316,18 @@ impl Timer {
         self.credit();
         self.save_log();
         self.end = None;
+        self.follows = false;
         self.left = self.total();
     }
 
+    /// Whether work was begun and now waits: paused partway, or the next
+    /// session not started. False for a fresh timer.
+    pub fn waiting(&self) -> bool {
+        !self.running() && (self.follows || self.left < self.total())
+    }
+
     fn set_mode(&mut self, m: Mode) {
+        self.follows = self.running() || self.waiting();
         self.credit();
         self.save_log();
         self.end = None;
@@ -399,6 +412,11 @@ impl Timer {
         self.cfg.music = !self.cfg.music;
         self.save_cfg();
         self.cfg.music
+    }
+
+    pub fn toggle_nudge(&mut self) {
+        self.cfg.nudge = !self.cfg.nudge;
+        self.save_cfg();
     }
 
     pub fn toggle_login(&mut self) {
@@ -503,6 +521,28 @@ mod tests {
         assert_eq!(week_without_today(5000.0, 3000.0), 2000.0);
         assert_eq!(week_without_today(3000.0, 3000.0), 0.0);
         assert_eq!(week_without_today(400.0, 3000.0), 0.0, "week was reset earlier today");
+    }
+
+    #[test]
+    fn waits_only_after_work_was_begun() {
+        let mut t = Timer {
+            cfg: Config::default(),
+            mode: Mode::Focus,
+            left: 25. * 60.,
+            end: None,
+            follows: false,
+            done: 0,
+            log: BTreeMap::new(),
+            last_credit: 0.0,
+            last_save: Instant::now(),
+        };
+        assert!(!t.waiting(), "fresh");
+        t.end = Some(Instant::now() + Duration::from_secs(60));
+        assert!(!t.waiting(), "running");
+        (t.end, t.left) = (None, 60.);
+        assert!(t.waiting(), "paused partway");
+        (t.follows, t.left) = (true, t.total());
+        assert!(t.waiting(), "next session not started");
     }
 
     #[test]

@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetWindow, SetWindowPos, WindowFromPoint,
     EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
     HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINEVENT_OUTOFCONTEXT, WM_NCACTIVATE,
-    WM_NCPAINT, WS_EX_TOPMOST, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWL_STYLE, HTBOTTOMRIGHT,
+    WM_INPUT, WM_NCPAINT, WM_WTSSESSION_CHANGE, WS_EX_TOPMOST, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWL_STYLE, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, MINMAXINFO, WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
     WS_MAXIMIZEBOX,
 };
@@ -53,6 +53,7 @@ pub fn install(hwnd: isize, mini: bool) {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZEBOX.0 as isize));
         let _ = SetWindowSubclass(hwnd, Some(subclass), 1, 0);
+        crate::nudge::listen(hwnd.0 as isize);
         // Tells the slim bar at once when another window comes forward. The
         // hooks last as long as the process.
         for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_REORDER] {
@@ -210,6 +211,18 @@ unsafe extern "system" fn subclass(
             // old-style one when focus changes (-1 means "don't repaint").
             WM_NCACTIVATE if MINI.load(Ordering::Relaxed) => DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)),
             WM_NCPAINT if MINI.load(Ordering::Relaxed) => LRESULT(0),
+            WM_INPUT => {
+                crate::nudge::key_pressed();
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_WTSSESSION_CHANGE => {
+                match wparam.0 as u32 {
+                    WTS_SESSION_LOCK => crate::nudge::set_locked(true),
+                    WTS_SESSION_UNLOCK => crate::nudge::set_locked(false),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
             WM_NCLBUTTONDBLCLK if wparam.0 == HTCAPTION as usize => LRESULT(0),
             WM_GETMINMAXINFO => {
                 let r = DefSubclassProc(hwnd, msg, wparam, lparam);

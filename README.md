@@ -23,6 +23,14 @@ The recording belongs to Plain Theory, Inc. and is licensed for personal, non-co
 
 In Settings, "Reset stats" starts the Today or Week total again from zero. Resetting Today also takes that time out of the week. Resetting Week leaves Today alone. The focus log in `log.json` is kept.
 
+## Nudges
+
+When a session waits (paused, or the next one not started) while YouTube, Stremio or SMPlayer makes sound and nobody types, the app dings and the slim bar flashes. The first nudge comes after 5 minutes, and the gaps grow to 10, 20, 40 and then 60. Typing, stopping the media, starting the timer, locking or sleeping starts the wait over. A fresh or reset timer never nudges.
+
+YouTube counts while its tab is the selected one in its window, since the app finds it by window title. "Nudge me back" in Settings turns nudges off, and turning Sound off makes them silent.
+
+The app only notes when a key was pressed, never which one, and saves nothing about what is playing. To try it in a dev build, set `POMODORO_NUDGE_SECS=10`.
+
 ## Start at login
 
 The "Start at login" switch in Settings controls it, and it is on by default. The app adds itself to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with `--minimized`, so at sign-in it opens minimized to the taskbar.
@@ -52,5 +60,6 @@ The first build takes about 10 minutes because GPUI is large. Later builds take 
 - `src/autostart.rs`: the login item
 - `src/sound.rs`: the end-of-session chime
 - `src/music.rs`: the background rain
+- `src/nudge.rs`: media detection and nudges
 - `src/frame.rs`: resize rules and the taskbar's height
 - `assets/`: fonts, SVG icons and `app.ico`. Regenerate the icon with `pwsh scripts/make-icon.ps1`.
