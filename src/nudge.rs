@@ -73,6 +73,11 @@ pub fn key_pressed() {
     LAST_KEY.store(epoch().elapsed().as_millis() as u64, Ordering::Relaxed);
 }
 
+/// Whether the screen is locked.
+pub fn is_locked() -> bool {
+    LOCKED.load(Ordering::Relaxed)
+}
+
 pub fn set_locked(locked: bool) {
     LOCKED.store(locked, Ordering::Relaxed);
 }

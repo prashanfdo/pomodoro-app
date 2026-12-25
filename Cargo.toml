@@ -13,6 +13,8 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 windows = { version = "0.62", features = [
     "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
     "Media_Core",
     "Media_Playback",
     "Win32_Foundation",

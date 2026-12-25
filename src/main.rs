@@ -7,6 +7,7 @@ mod nudge;
 mod sound;
 mod state;
 mod taskbar;
+mod watch;
 
 use std::borrow::Cow;
 use std::f32::consts::PI;
@@ -25,6 +26,7 @@ use music::Music;
 use nudge::Nudge;
 use state::{clock, duration, Field, Mode, Tick, Timer};
 use taskbar::Taskbar;
+use watch::Watch;
 
 // Palette from the design's :root.
 const WIN: u32 = 0x141416;
@@ -114,6 +116,8 @@ struct Pomodoro {
     /// How solid the slim bar is: 0 see-through, 1 with the mouse over it.
     solid: f32,
     nudge: Nudge,
+    /// Browser watch time and its nudge.
+    watch: Watch,
     /// When the last nudge began to flash.
     flash: Option<Instant>,
     /// The monitors seen on the last tick (`frame::layout`).
@@ -147,6 +151,7 @@ impl Pomodoro {
             confirm: None,
             solid: 0.,
             nudge: Nudge::new(),
+            watch: Watch::new(),
             flash: None,
             layout: frame::layout(),
             changes: frame::display_changes(),
@@ -210,6 +215,13 @@ impl Pomodoro {
                         }
                     }
                     if this.nudge.due(this.timer.cfg.nudge && this.timer.waiting()) {
+                        this.flash = Some(Instant::now());
+                        if this.timer.cfg.sound {
+                            sound::ding();
+                        }
+                    }
+                    let t = &this.timer;
+                    if this.watch.due(t.running(), t.waiting(), t.cfg.nudge) {
                         this.flash = Some(Instant::now());
                         if this.timer.cfg.sound {
                             sound::ding();
@@ -411,6 +423,7 @@ impl Drop for Pomodoro {
             }
         }
         self.timer.on_quit();
+        self.watch.save();
     }
 }
 
@@ -571,30 +584,47 @@ impl Render for Pomodoro {
                 .pl(px(18.))
                 .pr(px(10.))
                 // Time and label drag the window; the buttons stay clickable.
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .window_control_area(WindowControlArea::Drag)
-                        .font_family(MONO)
-                        .font_weight(FontWeight::LIGHT)
-                        .text_size(px(font))
-                        .text_color(rgb(blend(self.color(), INK, glow)))
-                        .child(clock(t.remaining())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .window_control_area(WindowControlArea::Drag)
-                        .text_size(px(12.))
-                        .text_color(rgb(ink))
-                        .child(t.mode.name()),
-                )
+                .map(|d| match self.watch.banner() {
+                    // After a watch nudge the text takes both their places.
+                    Some(text) => d.child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .window_control_area(WindowControlArea::Drag)
+                            .text_size(px((self.mini_h * 0.42).clamp(12., 16.)))
+                            .text_color(rgb(blend(self.color(), INK, glow)))
+                            .child(text.to_string()),
+                    ),
+                    None => d
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .window_control_area(WindowControlArea::Drag)
+                                .font_family(MONO)
+                                .font_weight(FontWeight::LIGHT)
+                                .text_size(px(font))
+                                .text_color(rgb(blend(self.color(), INK, glow)))
+                                .child(clock(t.remaining())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .window_control_area(WindowControlArea::Drag)
+                                .text_size(px(12.))
+                                .text_color(rgb(ink))
+                                .child(t.mode.name()),
+                        ),
+                })
                 .child(
                     div()
                         .flex()
@@ -651,19 +681,31 @@ impl Render for Pomodoro {
             .flex_col()
             .items_center()
             .justify_center()
-            .child(
-                div()
-                    .font_family(MONO)
-                    .font_weight(FontWeight::LIGHT)
-                    .text_size(px(58. * k))
-                    .line_height(px(58. * k))
-                    .flex()
-                    // GPUI has no letter-spacing, so each glyph gets the
-                    // design's -2px as a margin instead.
-                    .children(clock(t.remaining()).chars().enumerate().map(|(i, ch)| {
-                        div().when(i > 0, |d| d.ml(px(-2. * k))).child(ch.to_string())
-                    })),
-            )
+            .map(|d| match self.watch.banner() {
+                // After a watch nudge the text takes the clock's place.
+                Some(text) => d.child(
+                    div()
+                        .max_w(px(diameter - 56.))
+                        .text_center()
+                        .text_size(px(24. * k))
+                        .line_height(px(30. * k))
+                        .text_color(c)
+                        .child(text.to_string()),
+                ),
+                None => d.child(
+                    div()
+                        .font_family(MONO)
+                        .font_weight(FontWeight::LIGHT)
+                        .text_size(px(58. * k))
+                        .line_height(px(58. * k))
+                        .flex()
+                        // GPUI has no letter-spacing, so each glyph gets the
+                        // design's -2px as a margin instead.
+                        .children(clock(t.remaining()).chars().enumerate().map(|(i, ch)| {
+                            div().when(i > 0, |d| d.ml(px(-2. * k))).child(ch.to_string())
+                        })),
+                ),
+            })
             .child(div().text_color(rgb(MUTE)).text_size(px(13.)).mt(px(10.)).child(t.mode.name()))
             .child(dots);
 

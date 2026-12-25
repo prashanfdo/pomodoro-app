@@ -168,14 +168,14 @@ fn data_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-fn load<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
+pub fn load<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
     data_dir()
         .and_then(|d| std::fs::read_to_string(d.join(name)).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-fn store<T: Serialize>(name: &str, value: &T) {
+pub fn store<T: Serialize>(name: &str, value: &T) {
     let Some(dir) = data_dir() else { return };
     let Ok(json) = serde_json::to_string_pretty(value) else { return };
     // Write then rename, so a crash mid-write never leaves a truncated file.
@@ -185,11 +185,11 @@ fn store<T: Serialize>(name: &str, value: &T) {
     }
 }
 
-fn now_ms() -> f64 {
+pub fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
-fn day_key(ms: f64) -> String {
+pub fn day_key(ms: f64) -> String {
     let dt = Local.timestamp_millis_opt(ms as i64).single().unwrap_or_else(Local::now);
     dt.format("%Y-%m-%d").to_string()
 }
