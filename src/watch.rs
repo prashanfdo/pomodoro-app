@@ -158,9 +158,10 @@ impl Day {
     }
 }
 
-/// The text a ding shows: "Watched 25m today", or "Watched 1h 05m today".
+/// The text a ding shows, on two lines so it fits the slim bar: "Watched YouTube"
+/// over "25m today" or "1h 05m today".
 fn watched_text(secs: f64) -> String {
-    format!("Watched {} today", state::duration(secs))
+    format!("Watched YouTube\n{} today", state::duration(secs))
 }
 
 pub struct Watch {
@@ -311,9 +312,9 @@ mod tests {
 
     #[test]
     fn says_how_long_you_watched() {
-        assert_eq!(watched_text(25.0 * 60.0 + 59.0), "Watched 25m today");
-        assert_eq!(watched_text(65.0 * 60.0), "Watched 1h 05m today");
-        assert_eq!(watched_text(0.0), "Watched 0m today");
+        assert_eq!(watched_text(25.0 * 60.0 + 59.0), "Watched YouTube\n25m today");
+        assert_eq!(watched_text(65.0 * 60.0), "Watched YouTube\n1h 05m today");
+        assert_eq!(watched_text(0.0), "Watched YouTube\n0m today");
     }
 
     #[test]

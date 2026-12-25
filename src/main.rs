@@ -592,10 +592,12 @@ impl Render for Pomodoro {
                             .h_full()
                             .flex()
                             .items_center()
+                            .min_w_0()
                             .overflow_hidden()
-                            .whitespace_nowrap()
                             .window_control_area(WindowControlArea::Drag)
-                            .text_size(px((self.mini_h * 0.42).clamp(12., 16.)))
+                            // Two lines, to leave room for the buttons.
+                            .text_size(px((self.mini_h * 0.36).clamp(10., 13.)))
+                            .line_height(px((self.mini_h * 0.44).clamp(12., 16.)))
                             .text_color(rgb(blend(self.color(), INK, glow)))
                             .child(text.to_string()),
                     ),
@@ -687,8 +689,8 @@ impl Render for Pomodoro {
                     div()
                         .max_w(px(diameter - 56.))
                         .text_center()
-                        .text_size(px(24. * k))
-                        .line_height(px(30. * k))
+                        .text_size(px(19. * k))
+                        .line_height(px(26. * k))
                         .text_color(c)
                         .child(text.to_string()),
                 ),
