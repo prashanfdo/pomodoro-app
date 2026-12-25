@@ -60,6 +60,9 @@ const FADE_STEP: Duration = Duration::from_millis(16);
 const IDLE_STEP: Duration = Duration::from_millis(60);
 /// The nudge's flash and how many times it pulses.
 const FLASH: Duration = Duration::from_millis(4000);
+/// After monitors come or go, how long things must stay quiet before the
+/// window goes back to its spot. Docking rearranges windows in several steps.
+const SETTLE: Duration = Duration::from_millis(2000);
 const PULSES: f32 = 5.;
 
 struct Assets;
@@ -113,6 +116,14 @@ struct Pomodoro {
     nudge: Nudge,
     /// When the last nudge began to flash.
     flash: Option<Instant>,
+    /// The monitors seen on the last tick (`frame::layout`).
+    layout: String,
+    /// `frame::display_changes` on the last tick.
+    changes: u32,
+    /// When the monitors last changed, while waiting for them to settle.
+    /// Positions aren't saved meanwhile, since Windows is the one moving the
+    /// window then.
+    settling: Option<Instant>,
 }
 
 impl Pomodoro {
@@ -137,6 +148,9 @@ impl Pomodoro {
             solid: 0.,
             nudge: Nudge::new(),
             flash: None,
+            layout: frame::layout(),
+            changes: frame::display_changes(),
+            settling: None,
         };
         set_see_through(window, this.timer.cfg.mini);
         // The slim bar fades to solid under the mouse and back again after.
@@ -177,7 +191,7 @@ impl Pomodoro {
             window.resize(size(px(W), px(this.mini_h)));
         }
         // Put the window back where this state was last left.
-        if let (Some(tb), Some(pos)) = (&this.taskbar, this.timer.saved_pos(this.timer.cfg.mini)) {
+        if let (Some(tb), Some(pos)) = (&this.taskbar, this.timer.saved_pos(this.timer.cfg.mini, &this.layout)) {
             tb.move_to(pos);
         }
         this.sync(window);
@@ -228,9 +242,10 @@ impl Pomodoro {
             frame::unpin();
         }
         self.pinned = mini;
+        self.watch_displays(window);
         if let Some(pos) = self.taskbar.as_ref().and_then(Taskbar::position) {
-            if self.seen_pos == Some(pos) {
-                self.timer.remember_pos(mini, pos);
+            if self.seen_pos == Some(pos) && self.settling.is_none() {
+                self.timer.remember_pos(mini, pos, &self.layout);
             }
             self.seen_pos = Some(pos);
             let vp = window.viewport_size();
@@ -267,6 +282,34 @@ impl Pomodoro {
         if title != self.title {
             window.set_window_title(&title);
             self.title = title;
+        }
+    }
+
+    /// Docking or undocking makes Windows move the window: the slim bar gets
+    /// pushed off the taskbar. Once the monitors have been quiet for a moment,
+    /// put the window back where it was last left on this set of monitors.
+    fn watch_displays(&mut self, window: &mut Window) {
+        let (layout, changes) = (frame::layout(), frame::display_changes());
+        if layout != self.layout || changes != self.changes {
+            self.layout = layout;
+            self.changes = changes;
+            self.settling = Some(Instant::now());
+            self.seen_pos = None;
+            return;
+        }
+        if !self.settling.is_some_and(|t| t.elapsed() >= SETTLE) {
+            return;
+        }
+        self.settling = None;
+        self.seen_pos = None;
+        let mini = self.timer.cfg.mini;
+        if let (Some(tb), Some(pos)) = (&self.taskbar, self.timer.saved_pos(mini, &self.layout)) {
+            tb.move_to(pos);
+        }
+        if mini {
+            // The taskbar may be another height on this monitor.
+            self.mini_h = mini_height(window);
+            window.resize(size(px(W), px(self.mini_h)));
         }
     }
 
@@ -334,9 +377,9 @@ impl Pomodoro {
         // to where the other was last left (if that monitor is still there).
         if let Some(tb) = &self.taskbar {
             if let Some(pos) = tb.position() {
-                self.timer.remember_pos(was, pos);
+                self.timer.remember_pos(was, pos, &self.layout);
             }
-            if let Some(pos) = self.timer.saved_pos(on) {
+            if let Some(pos) = self.timer.saved_pos(on, &self.layout) {
                 // Move before resizing: crossing to a monitor with another DPI
                 // rescales the window, and the resize must use the new scale.
                 tb.move_to(pos);
@@ -363,7 +406,9 @@ impl Pomodoro {
 impl Drop for Pomodoro {
     fn drop(&mut self) {
         if let Some(pos) = self.taskbar.as_ref().and_then(Taskbar::position) {
-            self.timer.remember_pos(self.timer.cfg.mini, pos);
+            if self.settling.is_none() {
+                self.timer.remember_pos(self.timer.cfg.mini, pos, &self.layout);
+            }
         }
         self.timer.on_quit();
     }

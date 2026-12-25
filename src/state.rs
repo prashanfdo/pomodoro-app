@@ -49,14 +49,26 @@ pub struct Config {
     /// virtual-screen pixels, so it covers every monitor.
     pub pos_full: Option<(i32, i32)>,
     pub pos_mini: Option<(i32, i32)>,
+    /// The same, for each set of monitors the window has been used on (a
+    /// laptop alone, or docked), keyed by `frame::layout`. Plugging into a
+    /// dock puts each state back where it was last left on that setup.
+    pub spots: BTreeMap<String, Spot>,
     /// Size of the full window in logical pixels, once resized.
     pub size_full: Option<(f32, f32)>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { focus: 25, short: 5, long: 15, every: 4, auto: false, sound: true, login: true, mini: false, music: false, nudge: true, reset_day: None, reset_week: None, pos_full: None, pos_mini: None, size_full: None }
+        Self { focus: 25, short: 5, long: 15, every: 4, auto: false, sound: true, login: true, mini: false, music: false, nudge: true, reset_day: None, reset_week: None, pos_full: None, pos_mini: None, spots: BTreeMap::new(), size_full: None }
     }
+}
+
+/// Where each window state was last left on one set of monitors.
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spot {
+    pub full: Option<(i32, i32)>,
+    pub mini: Option<(i32, i32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -383,15 +395,23 @@ impl Timer {
         self.save_cfg();
     }
 
-    pub fn saved_pos(&self, mini: bool) -> Option<(i32, i32)> {
-        if mini { self.cfg.pos_mini } else { self.cfg.pos_full }
+    /// Where a state was last left on these monitors, or, on a setup not
+    /// seen before, where it was last left anywhere.
+    pub fn saved_pos(&self, mini: bool, layout: &str) -> Option<(i32, i32)> {
+        let spot = self.cfg.spots.get(layout).copied().unwrap_or_default();
+        let (here, anywhere) = if mini { (spot.mini, self.cfg.pos_mini) } else { (spot.full, self.cfg.pos_full) };
+        here.or(anywhere)
     }
 
-    /// Records where a window state sits. Writes only when it changed.
-    pub fn remember_pos(&mut self, mini: bool, pos: (i32, i32)) {
-        let slot = if mini { &mut self.cfg.pos_mini } else { &mut self.cfg.pos_full };
-        if *slot != Some(pos) {
-            *slot = Some(pos);
+    /// Records where a window state sits on these monitors. Writes only when
+    /// it changed.
+    pub fn remember_pos(&mut self, mini: bool, pos: (i32, i32), layout: &str) {
+        let spot = self.cfg.spots.entry(layout.to_string()).or_default();
+        let (here, anywhere) =
+            if mini { (&mut spot.mini, &mut self.cfg.pos_mini) } else { (&mut spot.full, &mut self.cfg.pos_full) };
+        if *here != Some(pos) || *anywhere != Some(pos) {
+            *here = Some(pos);
+            *anywhere = Some(pos);
             self.save_cfg();
         }
     }
@@ -521,6 +541,26 @@ mod tests {
         assert_eq!(week_without_today(5000.0, 3000.0), 2000.0);
         assert_eq!(week_without_today(3000.0, 3000.0), 0.0);
         assert_eq!(week_without_today(400.0, 3000.0), 0.0, "week was reset earlier today");
+    }
+
+    #[test]
+    fn each_set_of_monitors_keeps_its_own_spot() {
+        let mut cfg = Config { pos_mini: Some((1088, 1031)), pos_full: Some((5, 5)), ..Config::default() };
+        cfg.spots.insert("docked".into(), Spot { full: None, mini: Some((2000, -60)) });
+        let t = Timer {
+            cfg,
+            mode: Mode::Focus,
+            left: 25. * 60.,
+            end: None,
+            follows: false,
+            done: 0,
+            log: BTreeMap::new(),
+            last_credit: 0.0,
+            last_save: Instant::now(),
+        };
+        assert_eq!(t.saved_pos(true, "docked"), Some((2000, -60)));
+        assert_eq!(t.saved_pos(false, "docked"), Some((5, 5)), "not left there yet: last spot anywhere");
+        assert_eq!(t.saved_pos(true, "laptop"), Some((1088, 1031)), "new setup: last spot anywhere");
     }
 
     #[test]

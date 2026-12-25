@@ -7,16 +7,19 @@
 //!
 //! It also reads the taskbar's thickness, which sets the slim bar's height.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
-use windows::core::w;
+use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT,
     DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
     DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, PtInRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, PtInRect, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -29,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINEVENT_OUTOFCONTEXT, WM_NCACTIVATE,
     WM_INPUT, WM_NCPAINT, WM_WTSSESSION_CHANGE, WS_EX_TOPMOST, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWL_STYLE, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, MINMAXINFO, WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WS_MAXIMIZEBOX,
+    SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WS_MAXIMIZEBOX,
 };
 
 /// Smallest full window, in logical pixels.
@@ -188,6 +191,34 @@ pub fn taskbar_thickness() -> Option<i32> {
     (t > 0).then_some(t)
 }
 
+/// Bumped each time Windows says the displays or the taskbars changed.
+static DISPLAY_CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// How many display changes Windows has reported so far. A change in the
+/// count means monitors came or went, or a taskbar moved.
+pub fn display_changes() -> u32 {
+    DISPLAY_CHANGES.load(Ordering::Relaxed)
+}
+
+/// The connected monitors, as their rectangles in virtual-screen pixels,
+/// sorted. The same set of monitors gives the same text each time.
+pub fn layout() -> String {
+    unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, list: LPARAM) -> BOOL {
+        unsafe {
+            let list = &mut *(list.0 as *mut Vec<(i32, i32, i32, i32)>);
+            let r = &*r;
+            list.push((r.left, r.top, r.right, r.bottom));
+        }
+        true.into()
+    }
+    let mut list: Vec<(i32, i32, i32, i32)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&raw mut list as isize));
+    }
+    list.sort_unstable();
+    list.iter().map(|(l, t, r, b)| format!("{l},{t},{r},{b}")).collect::<Vec<_>>().join(" ")
+}
+
 unsafe extern "system" fn subclass(
     hwnd: HWND,
     msg: u32,
@@ -222,6 +253,16 @@ unsafe extern "system" fn subclass(
                     _ => {}
                 }
                 LRESULT(0)
+            }
+            // Docking or undocking. Windows then shoves the slim bar off the
+            // taskbar, into the area left for windows; the app puts it back.
+            WM_DISPLAYCHANGE => {
+                DISPLAY_CHANGES.fetch_add(1, Ordering::Relaxed);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_SETTINGCHANGE if wparam.0 as u32 == SPI_SETWORKAREA.0 => {
+                DISPLAY_CHANGES.fetch_add(1, Ordering::Relaxed);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
             }
             WM_NCLBUTTONDBLCLK if wparam.0 == HTCAPTION as usize => LRESULT(0),
             WM_GETMINMAXINFO => {
